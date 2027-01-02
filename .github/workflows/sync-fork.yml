@@ -1,0 +1,151 @@
+name: Sync Fork with Upstream
+on:
+  schedule:
+    - cron: '0 9 * * *'
+  workflow_dispatch:
+permissions:
+  actions: write
+  contents: read
+concurrency: sync-fork
+jobs:
+  sync:
+    if: github.repository == 'LGS-Inc/hermes-agent' && github.ref == 'refs/heads/main'
+    environment: lgs-fork-publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Fetch main and verify fork ownership
+        run: |
+          set -euo pipefail
+          git init -q
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git remote add upstream https://github.com/NousResearch/hermes-agent.git
+          git fetch --filter=blob:none --no-tags origin main
+          git fetch --filter=blob:none --no-tags upstream main
+          test "$(git rev-parse origin/main)" = "$GITHUB_SHA" || { echo "::error::origin/main moved"; exit 1; }
+          file=.github/workflows/sync-fork.yml
+          test "$(git diff --name-status origin/main^ origin/main)" = "$(printf 'A\t%s' "$file")" || { echo "::error::Changes outside sync file"; exit 1; }
+          test -z "$(git ls-tree upstream/main -- "$file")" || { echo "::error::Upstream owns $file"; exit 1; }
+          git merge-base --is-ancestor origin/main^ upstream/main
+          git read-tree upstream/main
+          git update-index --add --cacheinfo 100644,"$(git rev-parse origin/main:$file)","$file"
+          git config user.name LGS-Inc
+          git config user.email 236669936+LGS-Inc@users.noreply.github.com
+          next=$GITHUB_SHA
+          if [ "$(git rev-parse origin/main^)" != "$(git rev-parse upstream/main)" ]; then
+            next=$(git commit-tree "$(git write-tree --missing-ok)" -p upstream/main -m 'Keep LGS fork sync [skip ci]')
+          fi
+          echo "NEXT=$next" >> "$GITHUB_ENV"
+          git ls-remote --tags --refs upstream "v*" > expected
+          awk '$2 ~ /^refs\/tags\/v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$/ {print $2}' expected > releases
+          test -s releases
+          git ls-remote --tags --refs origin 'v*' > existing
+          awk 'NR==FNR {want[$1]=1;next} $2 in want {print $1,$2}' releases expected > stable
+          awk 'FILENAME==ARGV[1] {have[$2]=$1;next}
+               $2 in have && have[$2]!=$1 {print "Release tag conflict: " $2 > "/dev/stderr"; exit 1}
+               !($2 in have) {print $2}' existing stable > missing
+          if [ -s missing ]; then
+            sed 's/^.*/&:&/' missing | git fetch --filter=blob:none --no-tags upstream --stdin
+          fi
+      - name: Publish main with lease
+        env:
+          KEY: ${{ secrets.LGS_SYNC_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s\n' "$KEY" > "$RUNNER_TEMP/lgs-key"
+          unset KEY
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$RUNNER_TEMP/lgs-hosts"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/lgs-key -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/lgs-hosts -o StrictHostKeyChecking=yes"
+          echo "GIT_SSH_COMMAND=$GIT_SSH_COMMAND" >> "$GITHUB_ENV"
+          git remote set-url --push origin "git@github.com:$GITHUB_REPOSITORY.git"
+          git push --force-with-lease=refs/heads/main:$GITHUB_SHA origin "$NEXT:refs/heads/main"
+      - name: Disable upstream workflows and cancel their runs
+        if: always() && env.NEXT != ''
+        shell: python
+        run: |
+          import html, json, os, subprocess, time
+          from pathlib import Path
+
+          root = 'repos/' + os.environ['GITHUB_REPOSITORY'] + '/actions/'
+          sync = '.github/workflows/sync-fork.yml'
+          targets = {p for p in subprocess.check_output(
+              ['git','ls-tree','-rz','--name-only','upstream/main','.github/workflows/']
+          ).decode().split(chr(0)) if p.endswith(('.yml','.yaml')) and p.count('/') == 2}
+          disabled, cancelled = set(), set()
+
+          def api(path, method='GET'):
+              for attempt in range(4):
+                  cmd = ['gh','api',root+path,'-X',method]
+                  if method == 'GET':
+                      cmd += ['--paginate','--slurp']
+                  result = subprocess.run(cmd, capture_output=True, text=True)
+                  if not result.returncode:
+                      return json.loads(result.stdout) if method == 'GET' else None
+                  if attempt == 3:
+                      raise RuntimeError(result.stderr)
+                  time.sleep(2**attempt)
+
+          def sweep():
+              catalog = [w for page in api('workflows?per_page=100') for w in page['workflows']]
+              for w in catalog:
+                  if w['path'] != sync and w['state'] == 'active':
+                      api(f"workflows/{w['id']}/disable", 'PUT')
+                      disabled.add(w['path'])
+              return targets - {w['path'] for w in catalog if w['state']=='disabled_manually'}
+
+          def cancel_pending():
+              for status in ('queued','in_progress','waiting','pending','requested'):
+                  for page in api('runs?per_page=100&status='+status):
+                      for run in page['workflow_runs']:
+                          if run['path'] == sync or run['path'] not in targets | disabled:
+                              continue
+                          rid = run['id']
+                          if rid in cancelled:
+                              continue
+                          try:
+                              api(f'runs/{rid}/cancel','POST')
+                          except RuntimeError:
+                              if api(f'runs/{rid}')[0]['status'] != 'completed':
+                                  raise
+                          cancelled.add(rid)
+
+          try:
+              for attempt in range(90):
+                  pending = sweep()
+                  if disabled or attempt == 0 or not pending:
+                      cancel_pending()
+                  if not pending:
+                      break
+                  time.sleep(4)
+              else:
+                  raise RuntimeError('Workflow registration or disable failed: '+repr(pending))
+              if disabled:
+                  time.sleep(5)
+                  cancel_pending()
+              for rid in cancelled:
+                  if api(f'runs/{rid}')[0]['status'] != 'completed':
+                      try:
+                          api(f'runs/{rid}/force-cancel','POST')
+                      except RuntimeError:
+                          if api(f'runs/{rid}')[0]['status'] != 'completed':
+                              raise
+          finally:
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as summary:
+                  print('### Upstream workflows disabled', file=summary)
+                  for path in sorted(disabled):
+                      print('- <code>'+html.escape(path)+'</code>', file=summary)
+                  if not disabled:
+                      print('None newly disabled.', file=summary)
+                  print('Cancellation requests:',sorted(cancelled),file=summary)
+      - name: Mirror stable release tags without overwriting
+        run: |
+          set -euo pipefail
+          [ -s missing ] || exit 0
+          mapfile -t tags < missing
+          git push --atomic origin "${tags[@]}"
+      - name: Remove publish key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/lgs-key"
